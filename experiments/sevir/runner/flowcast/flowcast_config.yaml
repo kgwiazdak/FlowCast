@@ -84,6 +84,11 @@ flow_matching_params:
   flow_matching_method: "vanilla"
   sigma: 0.01
 
+loss_params:
+  loss_type: "mse"          # "mse" | "pinball"
+  quantiles: [0.5, 0.9, 0.95]
+  higher_quantile_weight: 0.5
+
 partial_evaluation_params:
   partial_evaluation: true
   partial_evaluation_interval: 1

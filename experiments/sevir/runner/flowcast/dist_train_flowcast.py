@@ -43,6 +43,7 @@ from common.utils.utils import EarlyStopping, compute_mean_std
 from common.models.flowcast.cuboid_transformer_unet import (
     CuboidTransformerUNet,
 )
+from common.losses.quantile_loss import MultiQuantilePinballLoss
 from omegaconf import OmegaConf
 from common.cfm.cfm import (
     ConditionalFlowMatcher,
@@ -212,6 +213,16 @@ def main():
     TIME_SPACING = config.data_params.time_spacing
     GRAD_CLIP = config.training_params.gradient_clip_val
     FLOW_MATCHING_METHOD = config.flow_matching_params.flow_matching_method
+
+    LOSS_TYPE = config.loss_params.loss_type
+    QUANTILES = (
+        OmegaConf.to_object(config.loss_params.quantiles)
+        if LOSS_TYPE == "pinball"
+        else None
+    )
+    HIGHER_QUANTILE_WEIGHT = config.loss_params.higher_quantile_weight
+    if LOSS_TYPE not in ("mse", "pinball"):
+        raise ValueError(f"Invalid loss_params.loss_type: {LOSS_TYPE}")
 
     if (
         EARLY_STOPPING_METRIC in ["partial_csi_m", "partial_mse"]
@@ -464,6 +475,9 @@ def main():
             "fp16": USE_FP16,
             "ema_model_saving": EMA_MODEL_SAVING,
             "ema_model_saving_decay": EMA_MODEL_SAVING_DECAY,
+            "loss_type": LOSS_TYPE,
+            "quantiles": QUANTILES,
+            "higher_quantile_weight": HIGHER_QUANTILE_WEIGHT,
         }
         wandb.init(
             project=project_name,
@@ -725,6 +739,7 @@ def main():
         unet_res_connect=UNET_RES_CONNECT,
         mean=mean,
         std=std,
+        quantile_levels=QUANTILES,
     )
 
     if preload_model_state_dict is not None:
@@ -831,9 +846,19 @@ def main():
             cleanup_ddp()
             sys.exit(1)
 
-    criterion = nn.MSELoss(
-        reduction="none"
-    )
+    def build_criterion(loss_type, quantiles, higher_quantile_weight):
+        if loss_type == "pinball":
+            quantile_weights = [1.0] + [higher_quantile_weight] * (
+                len(quantiles) - 1
+            )
+            return MultiQuantilePinballLoss(
+                quantiles=quantiles,
+                quantile_weights=quantile_weights,
+                reduction="none",
+            )
+        return nn.MSELoss(reduction="none")
+
+    criterion = build_criterion(LOSS_TYPE, QUANTILES, HIGHER_QUANTILE_WEIGHT)
 
     sigma = config.flow_matching_params.sigma
     if FLOW_MATCHING_METHOD == "vanilla":
@@ -1416,6 +1441,11 @@ def partial_evaluate_model(
                 t_batched = t * torch.ones(B, device=x_flow_local.device)
                 with torch.amp.autocast(device_type=device.type, enabled=use_fp16):
                     v_t = model(t_batched, x_flow_local, x_cond)
+                if getattr(model, "num_quantiles", 1) > 1:
+                    # ODE integration must stay in the base (B,T,H,W,C)
+                    # velocity space; drive the trajectory with the median
+                    # (q=0.5) quantile channel.
+                    v_t = v_t[..., model.median_quantile_idx, :]
                 return v_t.contiguous().view(B * T_future, Hz, Wz, Cz)
 
             t_span = torch.tensor([0.0, 1.0], device=x0_flat.device)

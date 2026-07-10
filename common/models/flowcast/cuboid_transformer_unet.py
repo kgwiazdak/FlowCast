@@ -1,5 +1,7 @@
 # Code Adapted from: (https://github.com/gaozhihan/PreDiff)
 
+from typing import List, Optional
+
 import torch
 from torch import nn
 from einops import rearrange
@@ -82,6 +84,8 @@ class CuboidTransformerUNet(nn.Module):
         # Normalization of the input
         mean=0.0,
         std=1.0,
+        # Quantile regression (pinball loss) output head
+        quantile_levels: Optional[List[float]] = None,
     ):
         super(CuboidTransformerUNet, self).__init__()
         # initialization mode
@@ -143,6 +147,20 @@ class CuboidTransformerUNet(nn.Module):
         assert H_in == H_out and W_in == W_out and C_in == C_out
         self.in_len = T_in
         self.out_len = T_out
+
+        if quantile_levels is not None:
+            if 0.5 not in quantile_levels:
+                raise ValueError(
+                    "quantile_levels must include 0.5 (median) since it is used "
+                    "as the deterministic velocity during ODE integration."
+                )
+            self.quantile_levels = list(quantile_levels)
+            self.num_quantiles = len(self.quantile_levels)
+            self.median_quantile_idx = self.quantile_levels.index(0.5)
+        else:
+            self.quantile_levels = None
+            self.num_quantiles = 1
+            self.median_quantile_idx = 0
         self.first_proj = TimeEmbedResBlock(
             channels=self.data_shape[-1],
             emb_channels=None,
@@ -408,7 +426,7 @@ class CuboidTransformerUNet(nn.Module):
         self.up_self_blocks = nn.ModuleList(up_self_blocks)
         self.down_time_embed_blocks = nn.ModuleList(down_time_embed_blocks)
         self.up_time_embed_blocks = nn.ModuleList(up_time_embed_blocks)
-        self.final_proj = nn.Linear(self.base_units, C_out)
+        self.final_proj = nn.Linear(self.base_units, C_out * self.num_quantiles)
 
         self.mean = mean
         self.std = std
@@ -582,4 +600,12 @@ class CuboidTransformerUNet(nn.Module):
                 if self.use_global_vector:
                     global_vectors = self.up_layer_global_proj[i - 1](global_vectors)
         x = self.final_proj(x[:, self.in_len :, ...])
+        if self.num_quantiles > 1:
+            # final_proj outputs C_out * Q channels laid out as Q outer / C_out
+            # inner, i.e. flat channel index = q * C_out + c. Reshape into a
+            # trailing (Q, C_out) pair so Q is its own axis for
+            # MultiQuantilePinballLoss's broadcast against the (Q-less) target.
+            B, T, H, W, _ = x.shape
+            C_out = self.target_shape[-1]
+            x = x.view(B, T, H, W, self.num_quantiles, C_out)
         return x

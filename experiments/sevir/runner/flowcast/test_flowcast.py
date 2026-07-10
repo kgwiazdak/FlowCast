@@ -164,6 +164,13 @@ TIME_EMBED_USE_SCALE_SHIFT_NORM = model_config["time_embed_use_scale_shift_norm"
 TIME_EMBED_DROPOUT = model_config["time_embed_dropout"]
 UNET_RES_CONNECT = model_config["unet_res_connect"]
 
+LOSS_TYPE = config.loss_params.loss_type
+QUANTILES = (
+    OmegaConf.to_object(config.loss_params.quantiles)
+    if LOSS_TYPE == "pinball"
+    else None
+)
+
 print(f"{DEBUG_PRINT_PREFIX}Debug Mode: {DEBUG_MODE}")
 print(f"{DEBUG_PRINT_PREFIX}Testing File: {TEST_FILE}")
 print(f"{DEBUG_PRINT_PREFIX}Testing Meta: {TEST_META}")
@@ -283,6 +290,8 @@ if ENABLE_WANDB:
             "probabilistic_samples": PROBABILISTIC_SAMPLES,
             "model": "flowcast",
             "model_save_path": MODEL_SAVE_PATH,
+            "loss_type": LOSS_TYPE,
+            "quantiles": QUANTILES,
         },
     )
 
@@ -432,6 +441,7 @@ else:
         unet_res_connect=UNET_RES_CONNECT,
         mean=checkpoint_mean,
         std=checkpoint_std,
+        quantile_levels=QUANTILES,
     )
     loaded_model.load_state_dict(checkpoint_model_state_dict)
     loaded_model = loaded_model.to(device)
@@ -518,6 +528,21 @@ else:
                     v_t = loaded_model(
                         t_batched, x_flow_local, x_cond
                     )
+                num_quantiles = (
+                    loaded_model.module.num_quantiles
+                    if isinstance(loaded_model, torch.nn.DataParallel)
+                    else loaded_model.num_quantiles
+                )
+                if num_quantiles > 1:
+                    median_quantile_idx = (
+                        loaded_model.module.median_quantile_idx
+                        if isinstance(loaded_model, torch.nn.DataParallel)
+                        else loaded_model.median_quantile_idx
+                    )
+                    # ODE integration must stay in the base (B,T,H,W,C)
+                    # velocity space; drive the trajectory with the median
+                    # (q=0.5) quantile channel.
+                    v_t = v_t[..., median_quantile_idx, :]
                 return v_t.view(B * (T_future), Hz, Wz, Cz)
 
             t_span = torch.tensor([0.0, 1.0], device=x0_flat.device)
